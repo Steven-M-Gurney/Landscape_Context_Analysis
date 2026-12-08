@@ -2,8 +2,6 @@
 
 # Wildlife Division Landscape Context Analysis
 
-### Author: Steven M. Gurney
-
 ### Suggested citation: Gurney, S. 2026. Wildlife Division landscape context analysis. Version 1.0. Michigan Department of Natural Resources, Wildlife Division, Planning and Adaptation Section. Lansing, MI, USA.
 
 #### Data: Large datasets and generated analytical outputs are not included in this repository. The Midwest Conservation Blueprint and Annual National Land Cover Database are publicly available through their respective data providers. Supporting spatial datasets, data snapshots, and summarized deer harvest data used in this analysis are retained internally within the Wildlife Division Planning and Adaptation Section repository. Individual deer harvest location records are not publicly available.
