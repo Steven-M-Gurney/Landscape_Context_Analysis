@@ -25,3 +25,5 @@ Understanding how Wildlife Division-administered public lands relate to and cont
 ### [Deer_Harvest_Landscape_Context_Analysis_04Dec2026.R](./Deer_Harvest_Landscape_Context_Analysis_04Dec2026.R) - Code used to evaluate reported deer harvest across multiple spatial scales and generate associated evidence statements.
 
 ### [Landscape_Context_Tool_08Dec2026.qmd](./Landscape_Context_Tool_08Dec2026.qmd) - Quarto code used to integrate analytical products into the interactive Wildlife Division Landscape Context Tool.
+
+### [Landscape_Context_Analysis_Report_08Dec2026.pdf](./Landscape_Context_Analysis_Report_08Dec2026.pdf) - Technical report documenting the analytical framework, data sources, methods, and considerations for interpreting and applying results.
