@@ -18,7 +18,7 @@ Understanding how Wildlife Division-administered public lands relate to and cont
 
 ## Repository Directory
 
-### [Blueprint_Landscape_Context_Analysis_04Dec2026.R](./Blueprint_Landscape_Context_Analysis_04Dec2026.R) - Code used to evaluate conservation priorities and connectivity across multiple spatial scales and generate associated maps and evidence statements.
+### [Blueprint_Landscape_Context_Analysis_08Dec2026.R](./Blueprint_Landscape_Context_Analysis_04Dec2026.R) - Code used to evaluate conservation priorities and connectivity across multiple spatial scales and generate associated maps and evidence statements.
 
 ### [NLCD_Landscape_Context_Analysis_04Dec2026.R](./NLCD_Landscape_Context_Analysis_04Dec2026.R) - Code used to evaluate broad land-cover patterns across multiple spatial scales and generate associated maps and evidence statements.
 
