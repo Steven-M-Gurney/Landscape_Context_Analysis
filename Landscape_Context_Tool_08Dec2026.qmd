@@ -1,0 +1,554 @@
+---
+title: "Wildlife Division Landscape Context Tool"
+subtitle: "Version 1.0"
+date: "08 DEC 2026"
+format:
+  html:
+    theme: cerulean
+    embed-resources: true
+    toc: false
+execute:
+  echo: false
+  warning: false
+  message: false
+editor: source
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+###############################################################################
+# 🗺 Landscape Context Tool — Staff-facing viewer
+# Michigan Department of Natural Resources
+# Wildlife Division, Planning and Adaptation Section
+# Author: Steven M. Gurney
+# Last updated: 8 DECEMBER 2026
+###############################################################################
+# PURPOSE
+# Display precomputed landscape-context evidence and publication-quality maps.
+# No spatial processing, metric calculations, or evidence generation occurs here.
+#
+# WORKFLOW
+# Standalone R analyses → Tool_Ready CSVs and PNGs → validation → browser viewer
+#
+# Run NLCD before Harvest when refreshing the analytical outputs. Blueprint
+# runs independently. Render this document after all outputs are complete.
+# Staff need only the finished HTML, not R, Quarto, or the project files.
+###############################################################################
+
+## 📦 1. Packages and configuration ----
+required_packages <- c("readr", "jsonlite", "base64enc")
+missing_packages <- required_packages[!vapply(required_packages, requireNamespace,
+                                              logical(1), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop("Install required packages: ", paste(missing_packages, collapse = ", "))
+}
+
+# Paths relative to the project root. Allow this QMD in the root or Code/.
+root_candidates <- c(".", "..")
+root_candidates <- root_candidates[dir.exists(file.path(root_candidates, "Outputs", "Tool_Ready"))]
+if (!length(root_candidates)) stop("Cannot find Outputs/Tool_Ready. Render from the project root or Code folder.")
+project_root <- normalizePath(root_candidates[1], winslash = "/", mustWork = TRUE)
+tool_root <- file.path(project_root, "Outputs", "Tool_Ready")
+
+default_area <- "Maple River SGA"
+default_map <- "Blueprint"
+default_tab <- "Blueprint"
+expected_area_count <- 104L
+scale_orders <- c(0L, 5L, 10L, 15L)
+scale_titles <- c("Management Area", "5 Miles", "10 Miles", "15 Miles")
+
+# Dataset registry: add future datasets here with matching tool-ready exports.
+# Feature names are exact identifiers from the December 4 analytical scripts.
+blueprint_broad <- "Medium + High + Highest Conservation Priority"
+blueprint_high <- "High + Highest Conservation Priority"
+cover_groups <- c("Forest", "Wetland", "Herbaceous Open Cover", "Cropland")
+registry <- list(
+  Blueprint = list(label = "Midwest Conservation Blueprint (2026)",
+                   tab = "Blueprint", map = TRUE, feature_column = "feature",
+                   features = list(c(blueprint_broad, blueprint_high),
+                                   blueprint_broad, blueprint_broad, blueprint_broad)),
+  NLCD = list(label = "Annual NLCD (2025)", tab = "Annual NLCD", map = TRUE,
+              feature_column = "cover_group", features = rep(list(cover_groups), 4)),
+  Harvest = list(label = "MDNR Deer Harvest Reports (2022)", tab = "Deer Harvest Reports",
+                 map = FALSE, feature_column = "feature",
+                 features = rep(list("Reported Deer Harvest"), 4))
+)
+```
+
+```{r}
+#| label: import-validate
+#| include: false
+
+###############################################################################
+## 🔍 2. Import and validate tool-ready products ----
+###############################################################################
+# ⭐ Why this matters: A missing row or stale map should be caught during the
+# build, not discovered by field staff. No missing evidence is silently filled.
+
+read_product <- function(folder, filename, fields) {
+  path <- file.path(folder, filename)
+  if (!file.exists(path)) stop("Missing required input: ", path, call. = FALSE)
+  x <- readr::read_csv(path, col_types = readr::cols(.default = readr::col_character()),
+                       show_col_types = FALSE, progress = FALSE)
+  if (nrow(readr::problems(x))) stop("CSV parsing problems: ", path)
+  missing <- setdiff(fields, names(x))
+  if (length(missing)) stop(path, " missing columns: ", paste(missing, collapse = ", "))
+  x
+}
+nonblank <- function(x) !is.na(x) & nzchar(trimws(x))
+assert <- function(ok, msg) if (!isTRUE(ok)) stop(msg, call. = FALSE)
+
+load_dataset <- function(id, cfg) {
+  folder <- file.path(tool_root, id)
+  evidence <- read_product(folder, "Evidence.csv", c("management_area", "scale_order",
+                          "scale_title", cfg$feature_column, "summary_text"))
+  names(evidence)[names(evidence) == cfg$feature_column] <- "feature"
+  coverage <- read_product(folder, "Coverage.csv", c("management_area", "scale_title",
+                                                     "mapped_percent", "coverage_note"))
+  assert(all(nonblank(evidence$management_area)) && all(nonblank(evidence$summary_text)),
+         paste(id, "has missing management-area identifiers or summary text."))
+  assert(all(evidence$scale_order %in% as.character(scale_orders)), paste(id, "has unexpected scale_order."))
+  evidence$scale_order <- as.integer(evidence$scale_order)
+  assert(all(evidence$scale_title == scale_titles[match(evidence$scale_order, scale_orders)]),
+         paste(id, "has inconsistent scale labels."))
+  areas <- sort(unique(evidence$management_area))
+  assert(length(areas) == expected_area_count, paste(id, "expected", expected_area_count,
+                                                     "management areas; found", length(areas)))
+  assert(!anyDuplicated(evidence[c("management_area", "scale_order", "feature")]),
+         paste(id, "has duplicate evidence keys."))
+  for (area in areas) for (i in seq_along(scale_orders)) {
+    rows <- evidence[evidence$management_area == area & evidence$scale_order == scale_orders[i], ]
+    assert(nrow(rows) == length(cfg$features[[i]]) && setequal(rows$feature, cfg$features[[i]]),
+           paste(id, "unexpected evidence inventory:", area, scale_titles[i]))
+  }
+  assert(all(nonblank(coverage$management_area)) && all(nonblank(coverage$scale_title)) &&
+           !anyDuplicated(coverage[c("management_area", "scale_title")]) &&
+           setequal(coverage$management_area, areas) && all(coverage$scale_title %in% scale_titles) &&
+           nrow(coverage) == length(areas) * length(scale_titles), paste(id, "invalid coverage inventory."))
+  # readr imports blank notes as NA. Blank means not flagged by upstream QA.
+  coverage$coverage_note[is.na(coverage$coverage_note)] <- ""
+  maps <- NULL
+  if (cfg$map) {
+    maps <- read_product(folder, "Map_Index.csv", c("management_area", "map_file", "map_ready", "map_bytes"))
+    assert(!anyDuplicated(maps$management_area) && setequal(maps$management_area, areas),
+           paste(id, "map inventory does not match evidence."))
+    ready <- !is.na(maps$map_ready) & toupper(maps$map_ready) == "TRUE" & nonblank(maps$map_file)
+    assert(all(ready), paste(id, "maps not ready:", paste(maps$management_area[!ready], collapse = ", "),
+                            "— run statewide map generation first."))
+    # Map paths are relative to the index directory, not the QMD or project root.
+    paths <- file.path(folder, maps$map_file)
+    assert(all(file.exists(paths)), paste(id, "missing PNG files:", paste(paths[!file.exists(paths)], collapse = ", ")))
+    maps$path <- normalizePath(paths, winslash = "/", mustWork = TRUE)
+    assert(all(tolower(tools::file_ext(maps$path)) == "png"), paste(id, "expected PNG maps."))
+    actual_bytes <- file.info(maps$path)$size
+    expected_bytes <- suppressWarnings(as.numeric(maps$map_bytes))
+    assert(all(is.finite(actual_bytes) & actual_bytes > 0 & actual_bytes == expected_bytes),
+           paste(id, "map sizes differ from the index; regenerate the index/maps."))
+  }
+  list(evidence = evidence, coverage = coverage, maps = maps, areas = areas)
+}
+
+products <- setNames(lapply(names(registry), function(id) load_dataset(id, registry[[id]])), names(registry))
+areas <- products[[1]]$areas
+for (id in names(products)) assert(identical(products[[id]]$areas, areas), paste(id, "management areas differ from other datasets."))
+assert(default_area %in% areas, "Default management area not found.")
+assert(default_map %in% names(registry) && registry[[default_map]]$map, "Invalid default map.")
+assert(default_tab %in% names(registry), "Invalid default tab.")
+```
+
+```{r}
+#| label: browser-products
+#| include: false
+
+###############################################################################
+## 📦 3. Prepare browser-ready data ----
+###############################################################################
+# Preserve upstream statement wording and feature order. Group records for
+# display only. Coverage is validated during import but not shown in the viewer.
+# Each original PNG is encoded once. No duplicate maps or alternate formats.
+
+make_area_cards <- function(p, cfg, area) {
+  lapply(seq_along(scale_orders), function(i) {
+    e <- p$evidence[p$evidence$management_area == area & p$evidence$scale_order == scale_orders[i], ]
+    e <- e[match(cfg$features[[i]], e$feature), ]
+    list(title = scale_titles[i],
+         statements = unname(lapply(seq_len(nrow(e)), function(j) {
+           list(feature = e$feature[j], text = e$summary_text[j])
+         })))
+  })
+}
+
+browser_datasets <- setNames(lapply(names(registry), function(id) {
+  p <- products[[id]]
+  cfg <- registry[[id]]
+  cards <- setNames(lapply(areas, function(a) make_area_cards(p, cfg, a)), areas)
+  maps <- NULL
+  if (cfg$map) {
+    maps <- setNames(lapply(areas, function(a) {
+      path <- p$maps$path[match(a, p$maps$management_area)]
+      list(src = base64enc::dataURI(file = path, mime = "image/png"),
+           filename = basename(path))
+    }), areas)
+  }
+  list(label = cfg$label, tab = cfg$tab, cards = cards, maps = maps,
+       show_features = identical(id, "NLCD"))
+}), names(registry))
+
+payload <- list(areas = as.list(areas), defaultArea = default_area,
+                defaultMap = default_map, defaultTab = default_tab,
+                datasets = browser_datasets)
+# Prevent HTML parser interpretation of any '<' inside JSON strings.
+payload_json <- jsonlite::toJSON(payload, auto_unbox = TRUE, null = "null", na = "null")
+payload_json <- gsub("<", "\\u003c", as.character(payload_json), fixed = TRUE)
+```
+
+```{r}
+#| label: embed-data
+#| results: asis
+cat('<script type="application/json" id="lc-data">', payload_json, '</script>\n', sep = "")
+```
+
+```{=html}
+<!-- 4. Staff-facing interface -->
+<div class="landscape-tool" id="lc-tool">
+
+  <section class="citation-section" aria-label="Suggested citation">
+    <p class="suggested-citation"><strong>Suggested citation:</strong> <span id="lc-citation">Gurney, S. 2026. Wildlife Division landscape context analysis. Version 1.0. Michigan Department of Natural Resources, Wildlife Division, Planning and Adaptation Section. Lansing, MI, USA.</span></p>
+    <button type="button" id="lc-copy-citation" class="lc-button">Copy citation</button>
+    <span id="lc-citation-status" class="copy-status" role="status"></span>
+  </section>
+  <section class="tool-intro" aria-label="About this tool">
+
+    <p><strong>What is this tool?</strong>
+    The Wildlife Division Landscape Context Tool is the interactive component of the
+    <a href="https://github.com/Steven-M-Gurney/Landscape_Context_Analysis"><em>Wildlife Division Landscape Context Analysis</em></a>
+    (Gurney 2026), which characterizes Wildlife Division-administered public lands and their contributions to surrounding landscapes.
+    Maps support qualitative interpretation of spatial patterns, while summaries provide quantitative evidence across multiple spatial scales.
+    Together, these resources support evidence-informed planning and management.</p>
+
+    <p><strong>How is this tool used?</strong>
+    Select a management area, explore available maps and dataset summaries, and consider how findings relate to planning and management needs.
+    Maps can be downloaded and summaries copied for documentation.
+    Results reflect available data coverage.
+    An associated technical report and supporting R code are available through the
+    <a href="https://github.com/Steven-M-Gurney/Landscape_Context_Analysis">Landscape Context Analysis GitHub repository</a>.</p>
+
+  </section>
+  <div class="tool-controls">
+    <div class="tool-control-group"><label for="lc-area">Management area</label><select id="lc-area"></select></div>
+    <div class="tool-control-group"><label for="lc-map-type">Map type</label><select id="lc-map-type"></select></div>
+  </div>
+  <h2 id="lc-area-title"></h2>
+  <section class="map-container" aria-label="Landscape context map">
+    <button type="button" id="lc-enlarge" class="map-button" aria-label="Open interactive map viewer"><img id="lc-map" alt=""></button>
+    <div class="map-actions"><span class="map-hint">Click map to zoom and pan.</span><a id="lc-download" class="lc-button" download>Download map (PNG)</a></div>
+  </section>
+  <section aria-labelledby="lc-evidence-heading">
+    <h2 id="lc-evidence-heading">Landscape context summaries</h2>
+    <div class="lc-tabs" id="lc-tabs" role="tablist" aria-label="Datasets"></div>
+    <div id="lc-panel" role="tabpanel" tabindex="0" class="lc-panel">
+      <div class="dataset-actions">
+        <p id="lc-dataset-label" class="dataset-label"></p>
+        <button type="button" id="lc-copy-all" class="lc-button">Copy all summaries</button>
+      </div>
+      <div class="evidence-grid" id="lc-cards"></div>
+    </div>
+  </section>
+  <p id="lc-status" class="lc-status" role="status" aria-live="polite"></p>
+  <footer class="lc-footer">Wildlife Division · Planning and Adaptation Section · December 2026</footer>
+  <noscript>This tool requires JavaScript to display maps and summaries.</noscript>
+</div>
+<dialog id="lc-lightbox" aria-label="Interactive landscape context map">
+  <div class="zoom-toolbar">
+    <button type="button" id="lc-zoom-out" class="lc-button" aria-label="Zoom out">−</button>
+    <button type="button" id="lc-zoom-in" class="lc-button" aria-label="Zoom in">+</button>
+    <button type="button" id="lc-zoom-reset" class="lc-button">Reset</button>
+    <span id="lc-zoom-level" aria-live="polite">100%</span>
+    <button type="button" id="lc-close" class="lc-button" autofocus>Close ×</button>
+  </div>
+  <div id="lc-map-viewport" tabindex="0" role="region" aria-label="Map: arrow keys to pan, plus or minus to zoom" aria-describedby="lc-zoom-hint">
+    <img id="lc-large-map" alt="" draggable="false">
+  </div>
+  <p id="lc-zoom-hint" class="zoom-hint">Scroll or use +/− to zoom. Drag or use arrow keys to pan. 100% fits the map to the window.</p>
+</dialog>
+
+<!-- 5. Shared styling; retains the original two-column control/card layout. -->
+<style>
+.landscape-tool {max-width:1200px;margin:0 auto;padding:0 1rem 2rem;color:#222;}
+.tool-intro {margin-bottom:1.5rem;}
+.tool-intro p {max-width:1000px;line-height:1.55;margin-bottom:.65rem;}
+.citation-section {max-width:1000px;margin-bottom:1.5rem;text-align:left;}
+.suggested-citation {font:inherit;color:inherit;line-height:1.55;margin:0 0 .65rem;text-align:left;}
+.copy-status {font-size:.88rem;margin-left:.5rem;}
+.documentation,.dataset-label,.map-hint,.lc-footer {font-size:.9rem;color:#555;}
+.tool-controls {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;padding:1.1rem;margin:1.25rem 0 1.5rem;background:#f5f5f5;border:1px solid #d9d9d9;border-radius:6px;}
+.tool-control-group {display:flex;flex-direction:column;min-width:0;}
+.tool-control-group label {font-weight:700;margin-bottom:.35rem;}
+.tool-control-group select {width:100%;padding:.55rem .65rem;font:inherit;background:white;color:#222;border:1px solid #888;border-radius:4px;}
+.map-container {margin:0 0 1.5rem;}
+.map-button {display:block;width:100%;padding:0;border:0;background:white;cursor:zoom-in;}
+#lc-map {display:block;width:100%;height:auto;max-height:760px;object-fit:contain;}
+.map-actions {display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-top:.5rem;flex-wrap:wrap;}
+.lc-button {display:inline-block;padding:.42rem .75rem;background:white;color:#225b7a;border:1px solid #7296ac;border-radius:4px;font:inherit;font-size:.88rem;text-decoration:none;cursor:pointer;}
+.lc-button:hover {background:#edf5fa;color:#225b7a;}
+.lc-tabs {display:flex;flex-wrap:wrap;gap:.25rem;border-bottom:2px solid #b7ccd9;margin-top:1rem;}
+.lc-tab {padding:.65rem .9rem;border:1px solid transparent;border-bottom:0;background:transparent;color:#285b78;font:inherit;font-weight:600;cursor:pointer;border-radius:5px 5px 0 0;}
+.lc-tab[aria-selected="true"] {background:#285b78;color:white;}
+.dataset-actions {display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;margin:.8rem 0;}
+.dataset-label {margin:0;}
+.evidence-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;align-items:stretch;}
+.evidence-section {display:flex;flex-direction:column;padding:1rem 1.1rem;border:1px solid #d9d9d9;border-radius:5px;background:white;min-width:0;}
+.evidence-section h3 {margin:0 0 .8rem;font-size:1.13rem;color:#285b78;border-bottom:1px solid #ddd;padding-bottom:.55rem;}
+.evidence-section p {margin:0 0 .7rem;line-height:1.5;}
+.feature-block + .feature-block {border-top:1px solid #e7e7e7;padding-top:.65rem;}
+.feature-title {display:block;font-size:.92rem;font-weight:700;margin-bottom:.2rem;}
+.card-actions {margin-top:auto;padding-top:.5rem;align-self:flex-start;}
+.lc-status {min-height:1.5em;margin:.5rem 0;font-size:.9rem;color:#285b78;}
+.lc-footer {border-top:1px solid #ddd;padding-top:1rem;margin-top:1rem;}
+#lc-lightbox {box-sizing:border-box;width:96vw;height:96vh;max-width:96vw;max-height:96vh;padding:.75rem;border:0;border-radius:6px;background:white;overflow:hidden;}
+#lc-lightbox[open] {display:flex;flex-direction:column;}
+#lc-lightbox::backdrop {background:rgba(0,0,0,.85);}
+.zoom-toolbar {display:flex;align-items:center;flex-wrap:wrap;gap:.5rem;padding-bottom:.6rem;}
+#lc-close {margin-left:auto;}
+#lc-zoom-level {font-size:.9rem;color:#555;min-width:3.5rem;text-align:center;}
+#lc-map-viewport {position:relative;flex:1;min-height:0;overflow:hidden;background:#f5f5f5;cursor:grab;touch-action:none;}
+#lc-map-viewport.dragging {cursor:grabbing;}
+#lc-large-map {position:absolute;top:0;left:0;display:block;max-width:none;max-height:none;width:auto;height:auto;transform-origin:0 0;user-select:none;pointer-events:none;}
+.zoom-hint {text-align:center;font-size:.85rem;color:#555;margin:.5rem 0 0;}
+#lc-tool :focus-visible,#lc-lightbox :focus-visible {outline:3px solid #3478a1;outline-offset:3px;}
+@media(max-width:750px){.tool-controls,.evidence-grid{grid-template-columns:1fr;}.landscape-tool{padding:0 .5rem 1rem;}.lc-tab{padding:.55rem;}}
+</style>
+
+<!-- 6. Browser-only interactivity; no analytical calculations. -->
+<script>
+(function () {
+  'use strict';
+  function init() {
+    const get = id => document.getElementById(id);
+    const data = JSON.parse(get('lc-data').textContent);
+    const areaSelect = get('lc-area');
+    const mapSelect = get('lc-map-type');
+    const tabs = get('lc-tabs');
+    const panel = get('lc-panel');
+    const cards = get('lc-cards');
+    const map = get('lc-map');
+    const download = get('lc-download');
+    const dialog = get('lc-lightbox');
+    const status = get('lc-status');
+    const entries = Object.entries(data.datasets);
+    let activeTab = data.defaultTab;
+
+    function element(tag, text, cls) {
+      const e = document.createElement(tag);
+      if (text !== undefined) e.textContent = text;
+      if (cls) e.className = cls;
+      return e;
+    }
+    function option(select, value, label) {
+      const e = element('option', label); e.value = value; select.append(e);
+    }
+    data.areas.forEach(a => option(areaSelect, a, a));
+    entries.filter(([, d]) => d.maps !== null).forEach(([id, d]) => option(mapSelect, id, d.label));
+    areaSelect.value = data.defaultArea;
+    mapSelect.value = data.defaultMap;
+
+    entries.forEach(([id, d]) => {
+      const b = element('button', d.tab, 'lc-tab');
+      b.type = 'button'; b.id = 'lc-tab-' + id;
+      b.setAttribute('role', 'tab'); b.setAttribute('aria-controls', panel.id);
+      b.dataset.id = id;
+      b.addEventListener('click', () => {activeTab = id; renderCards();});
+      tabs.append(b);
+    });
+    tabs.addEventListener('keydown', e => {
+      const buttons = Array.from(tabs.querySelectorAll('[role=tab]'));
+      const i = buttons.indexOf(document.activeElement);
+      if (i < 0) return;
+      let j;
+      if (e.key === 'ArrowRight') j = (i + 1) % buttons.length;
+      else if (e.key === 'ArrowLeft') j = (i + buttons.length - 1) % buttons.length;
+      else if (e.key === 'Home') j = 0;
+      else if (e.key === 'End') j = buttons.length - 1;
+      else return;
+      e.preventDefault(); buttons[j].focus(); buttons[j].click();
+    });
+
+    function renderMap() {
+      const area = areaSelect.value;
+      const dataset = data.datasets[mapSelect.value];
+      const item = dataset.maps[area];
+      get('lc-area-title').textContent = area;
+      map.src = item.src;
+      map.alt = dataset.label + ' landscape context map for ' + area + ', with 5-, 10-, and 15-mile boundaries.';
+      download.href = item.src;
+      download.download = item.filename;
+    }
+
+    // Clipboard API may be unavailable for local HTML. Use a selection-based
+    // fallback; report failure rather than claiming a copy succeeded.
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text); return true;
+        }
+      } catch (_) { /* try fallback */ }
+      const previous = document.activeElement;
+      const t = element('textarea'); t.value = text;
+      t.style.position = 'fixed'; t.style.left = '-9999px';
+      document.body.append(t); t.select();
+      let ok = false;
+      try {ok = document.execCommand('copy');} catch (_) { /* manual copy remains possible */ }
+      t.remove(); if (previous) previous.focus(); return ok;
+    }
+
+    async function copyWithFeedback(button, text, message, liveRegion) {
+      const original = button.dataset.label || button.textContent;
+      button.dataset.label = original;
+      const ok = await copyText(text);
+      liveRegion.textContent = ok ? message : 'Copy unavailable. Select the text and copy manually.';
+      button.textContent = ok ? 'Copied!' : original;
+      clearTimeout(button.copyTimer);
+      if (ok) button.copyTimer = setTimeout(() => {button.textContent = original;}, 1500);
+    }
+
+    get('lc-copy-citation').addEventListener('click', () => {
+      copyWithFeedback(get('lc-copy-citation'), get('lc-citation').textContent.trim(),
+                       'Citation copied.', get('lc-citation-status'));
+    });
+    get('lc-copy-all').addEventListener('click', () => {
+      const area = areaSelect.value;
+      const d = data.datasets[activeTab];
+      const text = [area, d.label, ...d.cards[area].map(card =>
+        card.title + '\n' + card.statements.map(s => s.text).join('\n\n'))].join('\n\n');
+      copyWithFeedback(get('lc-copy-all'), text, 'All four summaries copied.', status);
+    });
+
+    function renderCards() {
+      const d = data.datasets[activeTab];
+      const area = areaSelect.value;
+      status.textContent = '';
+      const allButton = get('lc-copy-all');
+      clearTimeout(allButton.copyTimer);
+      allButton.textContent = 'Copy all summaries';
+      tabs.querySelectorAll('[role=tab]').forEach(b => {
+        const selected = b.dataset.id === activeTab;
+        b.setAttribute('aria-selected', String(selected)); b.tabIndex = selected ? 0 : -1;
+      });
+      panel.setAttribute('aria-labelledby', 'lc-tab-' + activeTab);
+      get('lc-dataset-label').textContent = d.label;
+      cards.replaceChildren();
+      d.cards[area].forEach(card => {
+        const section = element('section', undefined, 'evidence-section');
+        section.append(element('h3', card.title));
+        card.statements.forEach(s => {
+          const block = element('div', undefined, 'feature-block');
+          if (d.show_features) block.append(element('span', s.feature, 'feature-title'));
+          block.append(element('p', s.text)); section.append(block);
+        });
+        const b = element('button', 'Copy summary', 'lc-button card-actions');
+        b.type = 'button'; b.setAttribute('aria-label', 'Copy ' + card.title + ' summary');
+        b.addEventListener('click', async () => {
+          // Preserve the upstream evidence verbatim.
+          const text = card.statements.map(s => s.text).join('\n\n');
+          const ok = await copyText(text);
+          status.textContent = ok ? card.title + ' summary copied.' : 'Copy unavailable. Select the summary text and copy manually.';
+          b.textContent = ok ? 'Copied!' : 'Copy summary';
+          if (ok) setTimeout(() => {b.textContent = 'Copy summary';}, 1500);
+        });
+        section.append(b); cards.append(section);
+      });
+    }
+
+    areaSelect.addEventListener('change', () => {renderMap(); renderCards();});
+    mapSelect.addEventListener('change', renderMap);
+    // Interactive map viewer. All operations are on the original embedded PNG.
+    const large = get('lc-large-map');
+    const viewport = get('lc-map-viewport');
+    let zoom = 1, fitScale = 1, panX = 0, panY = 0;
+    let drag = null;
+    const minZoom = 1, maxZoom = 8;
+    function clampPan() {
+      const w = large.naturalWidth * fitScale * zoom;
+      const h = large.naturalHeight * fitScale * zoom;
+      const vw = viewport.clientWidth, vh = viewport.clientHeight;
+      panX = w <= vw ? (vw-w)/2 : Math.min(0, Math.max(vw-w, panX));
+      panY = h <= vh ? (vh-h)/2 : Math.min(0, Math.max(vh-h, panY));
+    }
+    function updateZoom() {
+      clampPan();
+      large.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom * fitScale})`;
+      get('lc-zoom-level').textContent = Math.round(zoom * 100) + '%';
+      get('lc-zoom-out').disabled = zoom <= minZoom;
+      get('lc-zoom-in').disabled = zoom >= maxZoom;
+    }
+    function resetZoom() {
+      if (!dialog.open || !large.naturalWidth || !viewport.clientWidth || !viewport.clientHeight) return;
+      fitScale = Math.min(viewport.clientWidth / large.naturalWidth,
+                          viewport.clientHeight / large.naturalHeight);
+      zoom = 1; panX = 0; panY = 0; updateZoom();
+    }
+    function changeZoom(factor, x = viewport.clientWidth/2, y = viewport.clientHeight/2) {
+      if (!large.naturalWidth) return;
+      const old = zoom;
+      zoom = Math.min(maxZoom, Math.max(minZoom, zoom * factor));
+      if (zoom === 1) {resetZoom(); return;}
+      const ratio = zoom / old;
+      panX = x - (x-panX)*ratio; panY = y - (y-panY)*ratio;
+      updateZoom();
+    }
+    large.addEventListener('load', resetZoom);
+    get('lc-enlarge').addEventListener('click', () => {
+      large.alt = map.alt; large.style.transform = '';
+      dialog.showModal(); large.src = map.src;
+      if (large.complete && large.naturalWidth) resetZoom();
+      viewport.focus();
+    });
+    viewport.addEventListener('wheel', e => {
+      e.preventDefault();
+      const r = viewport.getBoundingClientRect();
+      changeZoom(e.deltaY < 0 ? 1.15 : 1/1.15, e.clientX-r.left, e.clientY-r.top);
+    }, {passive:false});
+    get('lc-zoom-in').addEventListener('click', () => changeZoom(1.25));
+    get('lc-zoom-out').addEventListener('click', () => changeZoom(1/1.25));
+    get('lc-zoom-reset').addEventListener('click', resetZoom);
+    viewport.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || drag || zoom <= 1) return;
+      drag = {id:e.pointerId, x:e.clientX-panX, y:e.clientY-panY};
+      viewport.classList.add('dragging'); viewport.setPointerCapture(e.pointerId);
+    });
+    viewport.addEventListener('pointermove', e => {
+      if (!drag || drag.id !== e.pointerId) return;
+      panX = e.clientX-drag.x; panY = e.clientY-drag.y; updateZoom();
+    });
+    function stopDragging() {drag = null; viewport.classList.remove('dragging');}
+    ['pointerup','pointercancel','lostpointercapture'].forEach(name =>
+      viewport.addEventListener(name, stopDragging));
+    viewport.addEventListener('keydown', e => {
+      const step = 50;
+      switch (e.key) {
+        case '+': case '=': changeZoom(1.25); break;
+        case '-': changeZoom(1/1.25); break;
+        case '0': case 'Home': resetZoom(); break;
+        case 'ArrowLeft': panX += step; updateZoom(); break;
+        case 'ArrowRight': panX -= step; updateZoom(); break;
+        case 'ArrowUp': panY += step; updateZoom(); break;
+        case 'ArrowDown': panY -= step; updateZoom(); break;
+        default: return;
+      }
+      e.preventDefault();
+    });
+    window.addEventListener('resize', resetZoom);
+    get('lc-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', e => {if (e.target === dialog) dialog.close();});
+    dialog.addEventListener('close', () => {
+      stopDragging(); large.removeAttribute('src'); get('lc-enlarge').focus();
+    });
+    renderMap(); renderCards();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
+```
